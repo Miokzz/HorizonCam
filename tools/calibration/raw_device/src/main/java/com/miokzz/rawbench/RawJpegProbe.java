@@ -19,14 +19,29 @@ final class RawJpegProbe implements AutoCloseable {
     private static final int WIDTH = 2 * RawFrame.WIDTH;
     private static final int HEIGHT = 2 * RawFrame.HEIGHT;
     private final Bitmap bitmap = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888);
-    private final int[] row = new int[WIDTH];
+    private final int[] row;
+    private final boolean nativeBitmap;
     private final Context app;
     private final File encoded;
     private int sequence;
 
-    RawJpegProbe(Context app, File output) {
+    RawJpegProbe(Context app, File output, boolean nativeBitmap) {
         this.app = app;
         this.encoded = new File(output, "display.jpg");
+        this.nativeBitmap = nativeBitmap;
+        this.row = nativeBitmap ? null : new int[WIDTH];
+        if (nativeBitmap) System.loadLibrary("horizon_raw_isp");
+    }
+
+    private static native boolean copyToBitmap(ByteBuffer rgb, Bitmap bitmap);
+
+    private void convertRows(ByteBuffer rgb) {
+        for (int y = 0; y < HEIGHT; y++) {
+            for (int x = 0; x < WIDTH; x++) {
+                row[x] = 0xff000000 | ((rgb.get() & 255) << 16) | ((rgb.get() & 255) << 8) | (rgb.get() & 255);
+            }
+            bitmap.setPixels(row, 0, WIDTH, 0, y, WIDTH, 1);
+        }
     }
 
     JSONObject publish(RawPipeline.Output output, long frameStarted) throws Exception {
@@ -34,11 +49,12 @@ final class RawJpegProbe implements AutoCloseable {
         ByteBuffer rgb = output.directRgb() == null
                 ? ByteBuffer.wrap(output.rgb()) : output.directRgb().asReadOnlyBuffer();
         rgb.rewind();
-        for (int y = 0; y < HEIGHT; y++) {
-            for (int x = 0; x < WIDTH; x++) {
-                row[x] = 0xff000000 | ((rgb.get() & 255) << 16) | ((rgb.get() & 255) << 8) | (rgb.get() & 255);
+        if (nativeBitmap) {
+            if (!rgb.isDirect() || !copyToBitmap(rgb, bitmap)) {
+                throw new IllegalStateException("Cannot convert direct RGB888 to the laboratory RGBA bitmap");
             }
-            bitmap.setPixels(row, 0, WIDTH, 0, y, WIDTH, 1);
+        } else {
+            convertRows(rgb);
         }
         long converted = System.nanoTime();
         try (var stream = new FileOutputStream(encoded)) {

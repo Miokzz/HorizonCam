@@ -110,10 +110,72 @@ def compare_implementations(args, reference_implementation="java", candidate_imp
         handle.write(json.dumps(output, indent=2, allow_nan=False) + "\n")
 
 
+def compare_rgb(args):
+    """Compare every delivered RGB byte, including the border, in bounded memory."""
+    fixtures = json.loads(args.fixtures.read_text(encoding="utf-8"))
+    runs = [json.loads((folder / "timing.json").read_text(encoding="utf-8")) for folder in (args.left, args.right)]
+    require(runs[0]["graphSha256"] == runs[1]["graphSha256"], "Model digests differ")
+    hashes = [{pair["label"]: pair["rgbSha256"] for pair in run["pairs"]} for run in runs]
+    labels = {fixture["label"] for fixture in fixtures}
+    require(len(fixtures) == len(LABELS) and labels == set(LABELS) == hashes[0].keys() == hashes[1].keys()
+            and all(len(run["pairs"]) == len(LABELS) for run in runs),
+            "The comparison requires all four unique fixture outputs")
+    report = {}
+    for fixture in fixtures:
+        label = fixture["label"]
+        size = int(np.prod(fixture["packedShape"])) * 3
+        images = []
+        for index, folder in enumerate((args.left, args.right)):
+            path = folder / f"{label}.rgb"
+            require(path.stat().st_size == size and file_digest(path) == hashes[index][label],
+                    f"RGB readback does not match device evidence for {label}")
+            images.append(np.memmap(path, mode="r", dtype=np.uint8))
+        histogram = np.zeros(256, np.int64)
+        for start in range(0, size, 1 << 20):
+            span = slice(start, start + (1 << 20))
+            diff = np.abs(images[0][span].astype(np.int16) - images[1][span])
+            histogram += np.bincount(diff, minlength=256)
+        report[label] = {"channels": size, "changedChannels": int(size - histogram[0]),
+                         "p95NearestRank": int(histogram.cumsum().searchsorted(np.ceil(.95 * size))),
+                         "max": int(np.flatnonzero(histogram)[-1])}
+    with args.output.open("x", encoding="utf-8") as target:
+        json.dump(report, target, indent=2)
+        target.write("\n")
+
+
+def pytorch_reference(fixture, shape, model):
+    # HRW1 stores calibrated noise coefficients in packed CFA order immediately
+    # after its header and packed FP32 photosites at the end of the file.
+    from tele_raw_restore import PHASE_CHANNELS, predict_tiled, restore, torch_invoke
+    with fixture.open("rb") as stream:
+        magic, height, width, _ = struct.unpack("<4sIII", stream.read(16))
+        require(magic == b"HRW1" and tuple(shape) == (height, width, 4), "Fixture geometry differs")
+        phase_profile = np.frombuffer(stream.read(32), dtype="<f4").reshape(4, 2)
+    profile = np.empty((3, 2), dtype=np.float32)
+    profile[PHASE_CHANNELS] = phase_profile
+    require(np.array_equal(profile[PHASE_CHANNELS], phase_profile), "Unequal green noise profiles")
+    offset = fixture.stat().st_size - int(np.prod(shape)) * 4
+    planes = np.memmap(fixture, dtype="<f4", mode="r", offset=offset, shape=tuple(shape))
+    prediction, sigma = predict_tiled(planes, profile, lambda patch: torch_invoke(model, patch))
+    return restore(planes, prediction, sigma, guarded=False)
+
+
 def score(args):
     require(args.modes[0] == "cpu" and len(set(args.modes)) == len(args.modes),
             "List each mode once, starting with CPU")
     require(not args.output.exists(), "Choose a new report path")
+    runs = {mode: json.loads((args.runs / mode / "timing.json").read_text(encoding="utf-8")) for mode in args.modes}
+    graph_sha = runs["cpu"]["graphSha256"]
+    require(all(run["graphSha256"] == graph_sha for run in runs.values()), "Backend runs used different weights")
+    model = None
+    if args.weights:
+        import torch
+        from tele_raw_restore import load_network
+        export = json.loads(args.export_report.read_text(encoding="utf-8"))
+        require(graph_sha == export["graphSha256"] and file_digest(args.weights) == export["weightsSha256"],
+                "PyTorch weights and device graph must match the recorded export")
+        torch.set_num_threads(2)
+        model = load_network(args.weights)
     renders = args.output.with_name(args.output.stem + "-images")
     renders.mkdir()
     manifest_rows = json.loads(args.fixtures.read_text(encoding="utf-8"))
@@ -130,7 +192,13 @@ def score(args):
         gains = sensor.optics.gain_field(sensor.mosaic.shape)
         cpu_data = np.memmap(args.runs / "cpu" / f"{label}.f32", dtype="<f4", mode="r", shape=tuple(row["packedShape"]))
         image_display_cpu = None
-        entry = {"setting": label, "classical": compare_display(baseline, jpeg, flat), "outputs": {}}
+        unfiltered, _ = render(orient_rgb(malvar(sensor.mosaic * gains) @ sensor.color_matrix.T, sensor.orientation), 1.5)
+        entry = {"setting": label, "graphSha256": graph_sha, "classical": compare_display(baseline, jpeg, flat),
+                 "singleMhcGainMap": compare_display(unfiltered, jpeg, flat), "outputs": {}}
+        if model is not None:
+            fixture = args.fixtures.parent / f"{label}.rawbench"
+            require(file_digest(fixture) == row["fixtureSha256"], "Fixture hash differs from the device input")
+            entry["cpuRawVsPyTorch"] = parity(cpu_data, pytorch_reference(fixture, row["packedShape"], model))
         destination = renders / label
         destination.mkdir()
         for mode in args.modes:
@@ -147,16 +215,15 @@ def score(args):
                         **compare_display(display, jpeg, flat)}
             evidence["numericPrecisionGate"] = (evidence["rawParityVsCpu"]["p95"] <= 1 / 958.67 and
                                                 evidence["displayParityVsCpu"]["p95"] <= 1)
-            if mode == "cpu":
+            if mode == "cpu" and graph_sha == MODEL_SHA:
                 pytorch = cv2.imread(str(baseline_dir / "neural-residual.png"))
                 if pytorch is not None:
                     evidence["displayParityVsLabPyTorch"] = parity(display, cv2.cvtColor(pytorch, cv2.COLOR_BGR2RGB))
-            if label == "detail-a":
-                device_rgb = args.runs / mode / f"{label}.rgb"
-                if device_rgb.is_file():
-                    rgb = np.fromfile(device_rgb, dtype=np.uint8).reshape((*sensor.mosaic.shape, 3))
-                    require(sensor.orientation == 1, "Device RGB parity requires unrotated reference")
-                    evidence["deviceIspParityVsHost"] = parity(rgb, display)
+            device_rgb = args.runs / mode / f"{label}.rgb"
+            if device_rgb.is_file():
+                rgb = np.fromfile(device_rgb, dtype=np.uint8).reshape((*sensor.mosaic.shape, 3))
+                require(sensor.orientation == 1, "Device RGB parity requires unrotated reference")
+                evidence["deviceIspParityVsHost"] = parity(rgb, display)
             save_display(destination / f"{mode}.png", display)
             entry["outputs"][mode] = evidence
         rows.append(entry)
@@ -174,6 +241,8 @@ if __name__ == "__main__":
     for name in ("fixtures", "baseline", "runs", "output"):
         report.add_argument(f"--{name}", type=Path, required=True)
     report.add_argument("--modes", nargs="+", required=True)
+    report.add_argument("--weights", type=Path, help="Evaluate the matching PyTorch model on each full fixture")
+    report.add_argument("--export-report", type=Path, help="Export metadata containing both model digests")
     report.set_defaults(action=score)
     compare = sub.add_parser("compare")
     for name in ("fixtures", "runs", "output"):
@@ -182,5 +251,11 @@ if __name__ == "__main__":
     compare.add_argument("--reference", default="java", choices=("java", "native"))
     compare.add_argument("--candidate", default="native", choices=("native", "resident", "resident-direct"))
     compare.set_defaults(action=lambda args: compare_implementations(args, args.reference, args.candidate))
+    rgb = sub.add_parser("compare-rgb", help="Verify archived RGB snapshots against device digests and compare all pixels")
+    for name in ("fixtures", "left", "right", "output"):
+        rgb.add_argument(f"--{name}", type=Path, required=True)
+    rgb.set_defaults(action=compare_rgb)
     args = parser.parse_args()
+    if args.action is score and bool(args.weights) != bool(args.export_report):
+        parser.error("Use --weights and --export-report together")
     args.action(args)

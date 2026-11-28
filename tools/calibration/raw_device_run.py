@@ -32,6 +32,8 @@ def install(args):
     adb(args, "install", "-r", "--no-incremental", str(args.apk))
     adb(args, "shell", "run-as", PACKAGE, "mkdir", "-p", "files/bench-input")
     paths = {"model.tflite": args.model}
+    if args.n2n is not None:
+        paths["real-n2n.tflite"] = args.n2n
     if args.int8 is not None:
         paths["int8.tflite"] = args.int8
     paths.update({f"{label}.rawbench": args.fixtures / f"{label}.rawbench" for label in LABELS})
@@ -60,6 +62,8 @@ def collect_one(args, mode, output, pairs, repeats, seconds, save, implementatio
                      "-e", "energySeconds", str(seconds), "-e", "save", str(save).lower(),
                      "-e", "implementation", implementation, "-e", "ispMath", args.isp_math,
                      "-e", "ispOutput", args.isp_output, "-e", "measureJpeg", str(args.measure_jpeg).lower(),
+                     "-e", "modelProfile", args.model_profile, "-e", "allRgb", str(args.all_rgb).lower(),
+                     "-e", "nativeBitmap", str(args.native_bitmap).lower(),
                      f"{PACKAGE}/.RawBench", capture_output=True, text=True, timeout=360)
     (output / "instrumentation.txt").write_text(instrument.stdout + instrument.stderr, encoding="utf-8")
     match = re.search(r"(?m)^(?:INSTRUMENTATION_STATUS|INSTRUMENTATION_RESULT): pid=(\d+)\s*$", instrument.stdout)
@@ -74,7 +78,9 @@ def collect_one(args, mode, output, pairs, repeats, seconds, save, implementatio
             files.extend(f"{label}.f32" for label in pairs)
         if args.measure_jpeg:
             files.append("display.jpg")
-        if "detail-a" in pairs:
+        if args.all_rgb:
+            files.extend(f"{label}.rgb" for label in pairs)
+        elif "detail-a" in pairs:
             files.append("detail-a.rgb")
     for name in files:
         with (output / name).open("xb") as handle:
@@ -151,6 +157,7 @@ def summarize(primary, cold):
     evidence = {"graphBytes": primary["graphBytes"], "graphSha256": primary["graphSha256"],
                 "implementation": primary.get("implementation", "java"), "ispMath": primary.get("ispMath", "stock"),
                 "ispOutput": primary.get("ispOutput", "full"),
+                "modelProfile": primary.get("modelProfile", "canonical"), "nativeBitmap": primary.get("nativeBitmap", False),
                 "coldMs": {part: distribution([report[part] / 1e6 for report in cold])
                            for part in ("engineNs", "delegateNs", "interpreterNs", "allocateNs") if part in primary},
                 "firstFrameMs": distribution([report["loops"][0]["totalNs"] / 1e6 for report in cold]),
@@ -242,6 +249,7 @@ if __name__ == "__main__":
     for name in ("apk", "model", "fixtures"):
         upload.add_argument(f"--{name}", type=Path, required=True)
     upload.add_argument("--int8", type=Path, help="Historical Java-only INT8 control")
+    upload.add_argument("--n2n", type=Path, help="Separate real HDR+ Noise2Noise FP32 graph")
     upload.set_defaults(action=install)
     capture = sub.add_parser("collect")
     capture.add_argument("--out", type=Path, required=True)
@@ -255,6 +263,9 @@ if __name__ == "__main__":
     capture.add_argument("--isp-math", choices=("stock", "divide9", "noise"), default="stock")
     capture.add_argument("--isp-output", choices=("full", "rgb"), default="full")
     capture.add_argument("--measure-jpeg", action="store_true", help="Probe JPEG encode and temporary MediaStore rows")
+    capture.add_argument("--native-bitmap", action="store_true", help="Convert direct RGB using a locked RGBA bitmap")
+    capture.add_argument("--all-rgb", action="store_true", help="Export all RGB snapshots outside timing")
+    capture.add_argument("--model-profile", choices=("canonical", "real-n2n"), default="canonical")
     capture.set_defaults(action=collect)
     offline = sub.add_parser("report")
     offline.add_argument("--runs", type=Path, required=True)
@@ -270,6 +281,10 @@ if __name__ == "__main__":
                 MODES if args.implementation == "java" else MODES[:-1])
         if args.isp_output != "full" and args.implementation != "resident":
             parser.error("RGB-only output requires the resident NHWC implementation")
+        if args.native_bitmap and (not args.measure_jpeg or args.implementation in ("java", "both")):
+            parser.error("--native-bitmap requires direct output and --measure-jpeg")
+        if args.model_profile == "real-n2n" and "int8" in args.modes:
+            parser.error("The real Noise2Noise graph is FP32")
         if args.isp_math != "stock" and args.implementation != "resident":
             parser.error("Experimental ISP math requires the resident NHWC implementation")
         if args.implementation.startswith("resident") and args.modes != ["gpu"]:

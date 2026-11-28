@@ -85,22 +85,34 @@ public final class RawBench extends Instrumentation {
         File inputs = new File(workspace, "bench-input");
         File output = new File(workspace, run);
         if (!output.mkdir()) throw new IllegalStateException("Choose a new run directory");
-        File graph = new File(inputs, mode.equals("int8") ? "int8.tflite" : "model.tflite");
+        String modelProfile = arguments.getString("modelProfile", "canonical");
+        boolean n2n = modelProfile.equals("real-n2n");
+        if ((!n2n && !modelProfile.equals("canonical")) || (n2n && mode.equals("int8"))) {
+            throw new IllegalArgumentException("Unsupported model profile for " + mode);
+        }
+        File graph = new File(inputs, n2n ? "real-n2n.tflite" : mode.equals("int8") ? "int8.tflite" : "model.tflite");
         String sha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(graph.toPath())));
-        if (!sha.equals(mode.equals("int8") ? QUANT_SHA : MODEL_SHA)) {
+        String expectedSha = n2n ? "d79454e26c6719c5a671ff49871cfaf589fac324294e57b4e839d287bada6464"
+                : mode.equals("int8") ? QUANT_SHA : MODEL_SHA;
+        if (!sha.equals(expectedSha)) {
             throw new IllegalArgumentException("Graph differs from the audited benchmark model");
         }
         if (Boolean.parseBoolean(arguments.getString("fidelity", "false"))) {
+            if (n2n) throw new IllegalArgumentException("Intermediate traces use the canonical reference");
             if (!"gpu".equals(mode)) throw new IllegalArgumentException("Fidelity audit requires strict GPU");
             if (!exportRaw || external || !optimized) throw new IllegalArgumentException("Audit requires native or resident");
             auditFidelity(graph, inputs, output, pairs, sha, resident, ispMath, math);
             return;
         }
         boolean measureJpeg = Boolean.parseBoolean(arguments.getString("measureJpeg", "false"));
+        boolean saveAllRgb = Boolean.parseBoolean(arguments.getString("allRgb", "false"));
+        boolean nativeBitmap = Boolean.parseBoolean(arguments.getString("nativeBitmap", "false"));
+        if (nativeBitmap && (!measureJpeg || !optimized)) throw new IllegalArgumentException("Native bitmap requires direct RGB and JPEG timing");
         PowerSamples samples = new PowerSamples(getTargetContext());
         JSONObject report = new JSONObject();
         report.put("mode", mode).put("implementation", implementation).put("pid", Process.myPid()).put("graphSha256", sha)
                 .put("graphBytes", graph.length()).put("ispMath", ispMath).put("ispOutput", outputMode)
+                .put("modelProfile", modelProfile).put("nativeBitmap", nativeBitmap)
                 .put("initialMemory", memory())
                 .put("initialPower", samples.snapshot());
         JSONArray loops = new JSONArray();
@@ -109,7 +121,7 @@ public final class RawBench extends Instrumentation {
         String libraryDir = getTargetContext().getApplicationInfo().nativeLibraryDir;
         try (RawPipeline engine = resident ? new ResidentIsp(graph, libraryDir, external, false, math, exportRaw)
                 : new RawEngine(mode, graph, libraryDir, optimized);
-             RawJpegProbe jpegProbe = measureJpeg ? new RawJpegProbe(getTargetContext(), output) : null) {
+             RawJpegProbe jpegProbe = measureJpeg ? new RawJpegProbe(getTargetContext(), output, nativeBitmap) : null) {
             RawPipeline.Setup setup = engine.setup();
             report.put("engineNs", System.nanoTime() - engineStart)
                     .put("delegateNs", setup.delegateNs()).put("interpreterNs", setup.interpreterNs())
@@ -132,7 +144,7 @@ public final class RawBench extends Instrumentation {
                     engine.run(frame);
                 }
                 JSONObject pair = new JSONObject().put("label", label).put("fixtureLoadNs", loadNs);
-                if (save) pair.put("rgbSha256", save(engine.output(), output, label));
+                if (save) pair.put("rgbSha256", save(engine.output(), output, label, saveAllRgb));
                 pairsEvidence.put(pair);
                 if (i == 0 && energySeconds > 0) {
                     report.put("idleWindow", samples.window(energySeconds, null));
@@ -242,17 +254,17 @@ public final class RawBench extends Instrumentation {
         return record;
     }
 
-    private static String save(RawPipeline.Output snapshot, File output, String label) throws Exception {
+    private static String save(RawPipeline.Output snapshot, File output, String label, boolean allRgb) throws Exception {
         File raw = new File(output, label + ".f32");
         File rgb = new File(output, label + ".rgb");
         MessageDigest digest = MessageDigest.getInstance("SHA-256");
         if (snapshot.directRgb() == null) {
             writeFloats(raw, snapshot.raw());
-            if (label.equals("detail-a")) Files.write(rgb.toPath(), snapshot.rgb());
+            if (allRgb || label.equals("detail-a")) Files.write(rgb.toPath(), snapshot.rgb());
             digest.update(snapshot.rgb());
         } else {
             if (snapshot.directRaw() != null) writeBuffer(raw, snapshot.directRaw());
-            if (label.equals("detail-a")) writeBuffer(rgb, snapshot.directRgb());
+            if (allRgb || label.equals("detail-a")) writeBuffer(rgb, snapshot.directRgb());
             ByteBuffer image = snapshot.directRgb().asReadOnlyBuffer();
             image.rewind();
             digest.update(image);
