@@ -108,15 +108,19 @@ class OfflineBurstTest(unittest.TestCase):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "manifest.json"
             json_write(path, {"schemaVersion": 1, "kind": "capture", "cfa": "GBRG", "reference": 0,
-                              "provenance": {"captureSessionId": "camera-session-42"},
+                              "provenance": {"captureSessionId": "camera-session-42", "captureSequenceId": 1},
                               "frames": [{"source": "first"}, {"source": "second"}]})
-            first = {"deviceModel": "SM-S9210", "firmware": "fixture", "logicalCameraId": "0",
+            first = {"captureSessionId":"camera-session-42","captureSequenceId":1,"burstIndex":0,
+                     "deviceModel": "SM-S9210", "firmware": "fixture", "logicalCameraId": "0",
                      "physicalCameraId": "6", "focalLengthMm": 7., "iso": 100, "exposureNs": 5_000_000,
                      "sensorCropRegion": [0, 0, 80, 96], "sensorTimestampNs": 200_000_000, "frameNumber": 40,
                      "pairId": "first", "dng": {"width": 80, "height": 96, "orientation": 1, "sha256": "a" * 64}}
-            second = dict(first, sensorTimestampNs=235_000_000, frameNumber=41, pairId="second",
+            second = dict(first, burstIndex=1, sensorTimestampNs=235_000_000, frameNumber=41, pairId="second",
                           dng=dict(first["dng"], sha256="b" * 64))
-            cases = ((second, None), (dict(second, iso=200), "settings or geometry changed"),
+            cases = ((second, None), (dict(second, captureSessionId="other"), "captureSessionId"),
+                     (dict(second, captureSequenceId=8), "captureSequenceId"),
+                     (dict(second, burstIndex=0), "request order"),
+                     (dict(second, iso=200), "settings or geometry changed"),
                      (dict(second, frameNumber=40), "frameNumber must increase"),
                      (dict(second, sensorTimestampNs=3_000_000_000), "over two seconds"))
             for frame, failure in cases:

@@ -4,6 +4,8 @@
 
 ## Execução
 
+A captura de tele real e as ablações com RAW reservado estão em [Qualidade da fusão no S24](TELE_BURST_QUALITY.md). As limitações de validação física descritas no ensaio histórico abaixo correspondem ao estado anterior a essas capturas.
+
 Em PowerShell, na raiz do repositório, com Python 3.12:
 
 ```powershell
@@ -24,7 +26,7 @@ $python = "$lab/venv/Scripts/python.exe"
   "kind": "capture",
   "cfa": "GBRG",
   "reference": 0,
-  "provenance": { "captureSessionId": "session-exemplo" },
+  "provenance": { "captureSessionId": "session-exemplo", "captureSequenceId": 1 },
   "frames": [{ "source": "pares/primeiro" }, { "source": "pares/segundo" }]
 }
 ```

@@ -120,6 +120,12 @@ def load_burst(path):
         source = (path.parent / entry["source"]).resolve()
         if kind == "capture":
             metadata = validate_manifest(source)
+            require(metadata.get("captureSessionId") == session,
+                    "Pair captureSessionId differs from declared burst session")
+            require(metadata.get("captureSequenceId") == provenance.get("captureSequenceId")
+                    and type(metadata.get("captureSequenceId")) is int,
+                    "Pair captureSequenceId differs from declared capture sequence")
+            require(metadata.get("burstIndex") == len(frames), "Pair order differs from capture request order")
             require(metadata.get("sensorCropRegion") is not None, "Capture needs declared sensor crop")
             require(dng_tags(source / "source.dng", metadata)["cfaPattern"] == PATTERN, "Capture CFA is not GBRG")
             digest = metadata["dng"]["sha256"].lower()
